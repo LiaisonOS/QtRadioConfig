@@ -1,0 +1,16 @@
+# Build output (qmake builds into a sibling *-build/ dir)
+*-build/
+build/
+
+# qmake / compile artifacts (in case of in-source builds)
+Makefile
+.qmake.stash
+*.o
+moc_*.cpp
+moc_*.h
+qrc_*.cpp
+ui_*.h
+*.autosave
+
+# built binary
+/QtRadioConfig
