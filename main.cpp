@@ -25,7 +25,9 @@ int main(int argc, char **argv)
                               QStringLiteral("dir"), QDir::homePath() + QStringLiteral("/.config/liaisonos/radios.d"));
     parser.addOption(touchOpt); parser.addOption(sysOpt); parser.addOption(usrOpt);
     parser.process(app);
-    const bool touch = parser.value(touchOpt) == QLatin1String("on");
+    const QString touchValue = parser.value(touchOpt).trimmed().toLower();
+    const bool touch = touchValue == QLatin1String("on") || touchValue == QLatin1String("true")
+                    || touchValue == QLatin1String("1") || touchValue == QLatin1String("yes");
 
     const QString base = QStringLiteral(
         "QWidget{background:#1e1e1e;color:#e0e0e0;font-size:%1px;}"
@@ -52,6 +54,11 @@ int main(int argc, char **argv)
         "QGroupBox::indicator:checked{background:#ffa500;border:1px solid #ffa500;}"
         "QSpinBox{background:#2d2d2d;color:#e0e0e0;border:1px solid #888;border-radius:4px;padding:%2px 8px;}"
         "QSpinBox:focus{border:1px solid #ffa500;}"
+        // a setting changed since the form opened: framed in orange until saved
+        "QLineEdit[changed=\"true\"],QPlainTextEdit[changed=\"true\"],QComboBox[changed=\"true\"],QSpinBox[changed=\"true\"]"
+        "{border:3px solid #ffa500;background:#2d2d2d;color:#ffa500;}"
+        "QCheckBox[changed=\"true\"]{color:#ffa500;font-weight:bold;}"
+        "QGroupBox[changed=\"true\"]{border:3px solid #ffa500;}"
         "QScrollArea{border:none;}"
         "QTableWidget{background:#232323;border:1px solid #444;border-radius:6px;}"
         "QHeaderView::section{background:#2a2a2a;color:#b8b8b8;border:none;padding:6px;}")

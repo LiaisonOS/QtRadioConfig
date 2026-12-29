@@ -3,6 +3,8 @@
 // Author : Sylvain Deguire (VA2OPS)
 //
 #include "MainWindow.h"
+#include "RigTools.h"
+#include <QFileInfo>
 #include "RadioEditor.h"
 #include "Theme.h"
 #include <QCheckBox>
@@ -16,12 +18,24 @@
 #include <QPushButton>
 #include <QTableWidget>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 #include <algorithm>
+
+// A drop-down the mouse wheel does NOT change. Turning the wheel to scroll the
+// window while the pointer happened to be over a list changed that list - on
+// the USB device list, that silently picked ANOTHER radio's device (12-29).
+// The wheel is passed on, so it scrolls the window as expected.
+class QuietCombo : public QComboBox {
+public:
+    using QComboBox::QComboBox;
+protected:
+    void wheelEvent(QWheelEvent *e) override { e->ignore(); }
+};
 
 static QComboBox *fullCombo()
 {
     // A drop-down that shows ALL its lines when opened.
-    auto *c = new QComboBox;
+    auto *c = new QuietCombo;
     c->setMaxVisibleItems(40);
     c->setStyleSheet(QStringLiteral("QComboBox { combobox-popup: 0; }"));
     c->setMinimumContentsLength(16);
@@ -114,8 +128,46 @@ MainWindow::MainWindow(const QString &systemDir, const QString &userDir, QWidget
     refresh(true);
 }
 
-void MainWindow::notice(const QString &text, bool problem)
+QString MainWindow::standing() const
 {
+    QStringList parts;
+    if (!m_damaged.isEmpty())
+        parts << QStringLiteral("These radio files of yours cannot be read, so their radios are NOT in the list "
+                                "(folder ~/.config/liaisonos/radios.d). Repair or remove the file:\n  ")
+                 + m_damaged.join(QStringLiteral("\n  "));
+    if (!m_bindProblem.isEmpty()) parts << m_bindProblem;
+    return parts.join(QStringLiteral("\n\n"));
+}
+
+void MainWindow::clearNotice()
+{
+    const QString still = standing();
+    if (still.isEmpty()) { m_noticeBox->hide(); return; }
+    notice(QString());
+}
+
+bool MainWindow::modeRunsOn(const QString &file, const QString &what)
+{
+    // A mode's rig daemon holds this radio's own CAT name (/dev/cat-<id>).
+    // Taking the radio away under it leaves the mode running on a device that
+    // no longer has a name. (Bluetooth and no-CAT radios have no such daemon.)
+    if (file.endsWith(QLatin1String(".bt.json"))) return false;
+    const QString dev = QStringLiteral("/dev/cat-") + QFileInfo(file).completeBaseName();
+    const qint64 pid = RigTools::rigDaemonOn(dev);
+    if (!pid) return false;
+    Radio r; m_store.find(file, &r);
+    notice(QStringLiteral("%1 was NOT %2: a mode is running on it right now (rig daemon, process %3). "
+                          "Stop that mode first. Nothing was changed.").arg(r.name().isEmpty() ? file : r.name(), what).arg(pid));
+    return true;
+}
+
+void MainWindow::notice(const QString &textIn, bool problemIn)
+{
+    // A standing problem (a radio file that cannot be read, a binding that
+    // failed) stays under whatever is said next: one notice never erases another.
+    const QString still = standing();
+    const QString text = textIn.isEmpty() ? still : (still.isEmpty() ? textIn : textIn + QStringLiteral("\n\n") + still);
+    const bool problem = problemIn || !still.isEmpty();
     m_noticeBox->setStyleSheet(problem
         ? QStringLiteral("QFrame{background:#3a1414;border:1px solid #cc4444;border-radius:6px;}QLabel{color:#ffd7d7;border:none;}")
         : QStringLiteral("QFrame{background:#16301a;border:1px solid #3f8f4f;border-radius:6px;}QLabel{color:#d7ffd9;border:none;}"));
@@ -173,6 +225,13 @@ void MainWindow::refresh(bool resort)
     const Presence &p = m_probe.presence();
     QMap<QString, Radio> mine;
     for (const Radio &r : m_store.load()) if (r.saved) mine.insert(r.file, r);
+    // A radio file that cannot be read is said, not skipped in silence.
+    const QStringList bad = m_store.damaged();
+    if (bad != m_damaged) {
+        m_damaged = bad;
+        if (!m_damaged.isEmpty()) notice(QString());
+        else if (m_noticeBox->isVisible() && m_noticeText->text().contains(QStringLiteral("cannot be read, so their radios"))) clearNotice();
+    }
 
     // Rows keep their place while devices come and go: a row never moves under
     // a finger. The order is only redone after something the operator did.
@@ -269,6 +328,7 @@ void MainWindow::onDevicesChanged()
 
 void MainWindow::toggleEnabled(const QString &file, bool on)
 {
+    if (!on && modeRunsOn(file, QStringLiteral("switched off"))) { refresh(false); return; }
     const Outcome o = m_store.setEnabled(file, on, m_probe.presence());
     if (!o.ok) {
         notice(o.message);
@@ -276,11 +336,13 @@ void MainWindow::toggleEnabled(const QString &file, bool on)
         if (o.rebind) openEditor(file, true);              // straight to the form, device list highlighted
         return;
     }
-    if (!o.disabledOthers.isEmpty())
+    if (!o.warnings.isEmpty())
+        notice(o.warnings.join(QStringLiteral("\n")));
+    else if (!o.disabledOthers.isEmpty())
         notice(QStringLiteral("%1 was switched off: it shares the interface just enabled. Its settings are kept.")
                    .arg(o.disabledOthers.join(", ")), false);
     else
-        m_noticeBox->hide();
+        clearNotice();
     m_bind.apply();
     refresh(true);
 }
@@ -303,17 +365,35 @@ void MainWindow::openEditorFor(const Radio &r, bool highlightDevice)
     const Outcome o = dlg.result();
     if (dlg.removed())
         notice(QStringLiteral("%1 was removed. No other radio was changed.").arg(r.name()), false);
+    else if (!o.warnings.isEmpty())
+        notice(QStringLiteral("Saved, but:\n") + o.warnings.join(QStringLiteral("\n"))
+               + (o.disabledOthers.isEmpty() ? QString()
+                  : QStringLiteral("\n%1 was switched off: it shares this radio's interface.").arg(o.disabledOthers.join(", "))));
     else if (!o.disabledOthers.isEmpty())
         notice(QStringLiteral("Saved. %1 was switched off: it shares this radio's interface. Its settings are kept.")
                    .arg(o.disabledOthers.join(", ")), false);
     else
-        m_noticeBox->hide();
+        clearNotice();
     m_bind.apply();
     refresh(true);
 }
 
 void MainWindow::onBindFinished(bool ok, const QString &message)
 {
-    if (!ok) notice(message);
+    // A binding failure is added UNDER what the notice already says (the names
+    // of the radios just switched off), and stays until a binding succeeds.
+    if (!ok) {
+        const QString still = standing();                  // what stood there BEFORE this failure
+        m_bindProblem = message;
+        const QString cur = m_noticeBox->isVisible() ? m_noticeText->text() : QString();
+        QString own = cur;
+        if (!still.isEmpty() && own.endsWith(still)) own.chop(still.size());
+        own = own.trimmed();
+        if (own == message) own.clear();
+        notice(own);
+    } else if (!m_bindProblem.isEmpty()) {
+        const QString was = m_bindProblem; m_bindProblem.clear();
+        if (m_noticeBox->isVisible() && m_noticeText->text().trimmed() == was.trimmed()) clearNotice();
+    }
     if (!m_bind.busy()) onDevicesChanged();            // the names have settled: now look
 }

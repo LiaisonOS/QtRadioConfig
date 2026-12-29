@@ -71,8 +71,8 @@ QString RigTools::checkTarget(const Target &t, bool needFree) const
     if (t.rigId.trimmed().isEmpty()) return QStringLiteral("Set the Hamlib rig ID first.");
     if (needFree) {
         const qint64 pid = rigDaemonOn(t.device);
-        if (pid) return QStringLiteral("A mode is using this radio right now (rig daemon, process %1). "
-                                       "Stop that mode, then test. Nothing was done.").arg(pid);
+        if (pid) return QStringLiteral("A rig daemon is already using this radio's device (process %1) - normally a mode "
+                                       "running on it. Stop that mode, then test. Nothing was done.").arg(pid);
     }
     return QString();
 }
@@ -230,14 +230,41 @@ void RigTools::pttOn(const Target &t)
     m_pttStarting = true; m_pttTries = 0; m_pttStep = 0;
     emit busyChanged();
     m_pttProc->start(RIGCTLD, args);
+
+    // A radio keyed by a CAT command (PTT = RIG) does NOT un-key when its rig
+    // daemon is killed. If this program dies during the test, nothing would be
+    // left to send the release. So a small guard waits beside it: it reads a
+    // pipe held by this program. "ok" on the pipe = normal end, the guard
+    // leaves. The pipe closing with no "ok" = this program died: the guard
+    // waits for the test daemon to let go of the device, then sends one
+    // "T 0" straight on the radio's device.
+    if (m_pttTarget.ptt == QLatin1String("RIG") && m_pttProc->waitForStarted(2000)) {
+        QStringList unkey{"rigctl", "-m", t.rigId.trimmed(), "-r", t.device};
+        if (!t.baud.isEmpty()) unkey << "-s" << t.baud;
+        unkey << lineArgs(m_pttTarget) << "T" << "0";
+        static const char *script =
+            "rp=$1; shift; IFS= read -r x; [ \"$x\" = ok ] && exit 0; "
+            "n=0; while kill -0 \"$rp\" 2>/dev/null && [ $n -lt 40 ]; do sleep 0.1; n=$((n+1)); done; "
+            "exec \"$@\"";
+        m_pttGuardProc = new QProcess(this);
+        m_pttGuardProc->setProcessChannelMode(QProcess::ForwardedChannels);
+        m_pttGuardProc->setInputChannelMode(QProcess::ManagedInputChannel);
+        m_pttGuardProc->start("/bin/sh", QStringList{"-c", QString::fromLatin1(script), "li-ptt-guard",
+                                                     QString::number(m_pttProc->processId())} + unkey);
+    }
     m_pttRetry->start();
 }
 
 void RigTools::pttTryConnect()
 {
     if (!m_pttProc) return;
-    if (++m_pttTries > 30) {                                 // 3 seconds: the daemon never opened its port
-        pttTeardown(true, false, QStringLiteral("The rig daemon did not come up — the device may be in use by a running mode."));
+    // The rig daemon talks to the radio BEFORE it opens its port: a radio that
+    // is switched off or slow makes it wait. It is given 20 seconds while it is
+    // alive (a daemon that died is reported at once, by its own signal). No
+    // other rig daemon holds the device - that was checked before starting.
+    if (++m_pttTries > 200) {
+        pttTeardown(true, false, QStringLiteral("The radio did not answer within 20 seconds, so nothing was keyed. Check that the "
+                                                "radio is switched on, and its rig ID and baud rate."));
         return;
     }
     if (m_pttSock) { m_pttSock->disconnect(this); m_pttSock->deleteLater(); }
@@ -331,6 +358,16 @@ void RigTools::pttTeardown(bool tell, bool ok, const QString &message)
             text += QStringLiteral("  WARNING: the radio did not confirm the release. LOOK AT THE RADIO — if it is still "
                                    "transmitting, un-key it by hand (PTT / power) now.");
         }
+    }
+    // The release is done (or said to have failed): the guard is told this was
+    // a normal end, LAST, so it stays on watch until this very point.
+    if (m_pttGuardProc) {
+        QProcess *g = m_pttGuardProc; m_pttGuardProc = nullptr;
+        g->write("ok\n");
+        g->waitForBytesWritten(500);
+        g->closeWriteChannel();
+        if (!g->waitForFinished(1500)) { g->kill(); g->waitForFinished(500); }
+        g->deleteLater();
     }
     m_pttOn = false; m_pttStarting = false; m_pttStep = 0;
     if (had) emit busyChanged();

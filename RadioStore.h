@@ -77,6 +77,7 @@ struct Outcome {
     QStringList written;                   // EVERY radio file this call wrote
     QStringList removed;                   // every radio file this call removed
     QStringList disabledOthers;            // names of radios switched off
+    QStringList warnings;                  // the change was made, but something around it was NOT - always shown
     bool        rebind = false;            // refused: its USB device is absent, another one is plugged in
 };
 
@@ -89,6 +90,9 @@ public:
     // takes that model out of "Add a radio" (a second one can be added).
     QList<Radio> factoryModels() const;
     bool find(const QString &file, Radio *out) const;
+    // The operator's radio files that cannot be read ("name.json: reason").
+    // They are never shown as radios - and never passed over in silence.
+    QStringList damaged() const;
 
     // ---- identity ---------------------------------------------------------
     static QSet<QString> usbKeys(const QJsonObject &usb);
@@ -124,8 +128,10 @@ public:
 private:
     bool isSavedFile(const QString &file) const;
     bool readFile(const QString &file, QJsonObject *out) const;
-    bool writeRadio(const QString &file, const QJsonObject &data, QString *err);
-    bool writeEnabled(const QString &file, bool on, QString *err);
+    // `warn`: the file WAS written but the modes cannot see it (no link in the
+    // system folder). With `warn` given that is success + a warning to show.
+    bool writeRadio(const QString &file, const QJsonObject &data, QString *err, QString *warn = nullptr);
+    bool writeEnabled(const QString &file, bool on, QString *err, QString *warn = nullptr);
 
     QString m_sys, m_user;
 };

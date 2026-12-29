@@ -61,6 +61,9 @@ AudioView RadioStore::audioView(const QJsonObject &data)
     if (v.out >= 0 && lv.value("out_control").toString() == "PCM") v.outControl = "PCM";
     const bool stored = v.out >= 0 || v.in >= 0 || v.monitor >= 0 || !v.agc.isEmpty();
     if (stored) return v;
+    // "Leave every level as it is" is a choice of its own, stored as such: the
+    // sound card is then not touched at all when a mode starts.
+    if (lv.value("leave").toBool()) return v;
 
     const QString script = audio.value("script").toString().trimmed();
     if (!script.isEmpty()) {
@@ -188,7 +191,11 @@ bool RadioStore::devicePresent(const QJsonObject &data, const Presence &p, QStri
 bool RadioStore::readFile(const QString &file, QJsonObject *out) const
 {
     // The operator's own copy wins over a factory file of the same name.
+    // But when the operator's copy exists and cannot be read, the answer is
+    // "cannot be read" - never the factory data shown as the operator's radio.
+    const bool own = QFileInfo::exists(m_user + "/" + file);
     for (const QString &dir : {m_user, m_sys}) {
+        if (own && dir != m_user) break;
         QFile f(dir + "/" + file);
         if (!f.open(QIODevice::ReadOnly)) continue;
         QJsonParseError e;
@@ -198,6 +205,22 @@ bool RadioStore::readFile(const QString &file, QJsonObject *out) const
         return true;
     }
     return false;
+}
+
+QStringList RadioStore::damaged() const
+{
+    QStringList out;
+    for (const QString &name : QDir(m_user).entryList({"*.json"}, QDir::Files, QDir::Name)) {
+        QFile f(m_user + "/" + name);
+        if (!f.open(QIODevice::ReadOnly)) { out << name + ": " + f.errorString(); continue; }
+        QJsonParseError e;
+        const QJsonDocument d = QJsonDocument::fromJson(f.readAll(), &e);
+        if (e.error != QJsonParseError::NoError)
+            out << QString("%1: %2 (near character %3)").arg(name, e.errorString()).arg(e.offset);
+        else if (!d.isObject())
+            out << name + ": it does not hold a radio";
+    }
+    return out;
 }
 
 bool RadioStore::isSavedFile(const QString &file) const
@@ -340,10 +363,27 @@ QString RadioStore::uniqueModel(const QString &vendor, const QString &modelIn, c
 // ---------------------------------------------------------------------------
 // writing
 // ---------------------------------------------------------------------------
-bool RadioStore::writeRadio(const QString &file, const QJsonObject &data, QString *err)
+bool RadioStore::writeRadio(const QString &file, const QJsonObject &data, QString *err, QString *warn)
 {
     if (!QDir().mkpath(m_user)) { if (err) *err = "cannot create " + m_user; return false; }
     const QString userPath = m_user + "/" + file, sysPath = m_sys + "/" + file;
+
+    // A factory file has this very name: it is set aside FIRST, so removing the
+    // saved radio brings it back. If that copy cannot be made, nothing is
+    // written at all - the factory model is never traded for a failed copy.
+    const QFileInfo si(sysPath);
+    const bool factoryThere = !si.isSymLink() && si.exists();
+    if (factoryThere) {
+        const QString keep = m_user + "/.factory";
+        if (!QDir().mkpath(keep)) {
+            if (err) *err = "the folder " + keep + " (where the factory model is kept) could not be created";
+            return false;
+        }
+        if (!QFileInfo::exists(keep + "/" + file) && !QFile::copy(sysPath, keep + "/" + file)) {
+            if (err) *err = "the factory model could not be kept aside in " + keep;
+            return false;
+        }
+    }
 
     QSaveFile f(userPath);                                  // whole file or nothing
     if (!f.open(QIODevice::WriteOnly)) { if (err) *err = f.errorString(); return false; }
@@ -352,31 +392,29 @@ bool RadioStore::writeRadio(const QString &file, const QJsonObject &data, QStrin
 
     // The supervisor reads the system folder: the radio must be reachable
     // there, as a link to the operator's file.
-    const QFileInfo si(sysPath);
     if (si.isSymLink()) {
         if (si.symLinkTarget() == QFileInfo(userPath).absoluteFilePath()) return true;
         QFile::remove(sysPath);
-    } else if (si.exists()) {
-        // A factory file has this very name: keep it aside before the link
-        // takes its place, so removing the saved radio brings it back.
-        const QString keep = m_user + "/.factory";
-        QDir().mkpath(keep);
-        if (!QFileInfo::exists(keep + "/" + file)) QFile::copy(sysPath, keep + "/" + file);
+    } else if (factoryThere) {
         QFile::remove(sysPath);
     }
     if (!QFile::link(QFileInfo(userPath).absoluteFilePath(), sysPath)) {
-        if (err) *err = "saved, but the link in " + m_sys + " could not be made - the modes will not see this radio";
+        // The radio IS saved. Saying "could not save" made the operator save
+        // again, and each try created one more numbered radio.
+        const QString text = file + " was saved, but its link in " + m_sys + " could not be made: the modes will not see this radio";
+        if (warn) { *warn = text; return true; }
+        if (err) *err = text;
         return false;
     }
     return true;
 }
 
-bool RadioStore::writeEnabled(const QString &file, bool on, QString *err)
+bool RadioStore::writeEnabled(const QString &file, bool on, QString *err, QString *warn)
 {
     QJsonObject d;
     if (!readFile(file, &d)) { if (err) *err = "cannot read " + file; return false; }
     d["enabled"] = on;                                       // this key only
-    return writeRadio(file, d, err);
+    return writeRadio(file, d, err, warn);
 }
 
 Outcome RadioStore::save(const QString &originalFile, QJsonObject data, const Presence &p, const SaveOptions &o)
@@ -458,19 +496,26 @@ Outcome RadioStore::save(const QString &originalFile, QJsonObject data, const Pr
     }
 
     // ---- nothing was written before this line ------------------------------
-    QString err;
-    if (!writeRadio(file, data, &err)) { out.message = "Could not save: " + err; return out; }
+    QString err, warn;
+    if (!writeRadio(file, data, &err, &warn)) { out.message = "Could not save: " + err + ". Nothing was changed."; return out; }
     out.written << file;
     out.file = file;
+    if (!warn.isEmpty()) out.warnings << warn;
 
     // Renamed: the old name goes (its factory file, if one was set aside, comes back).
     if (editingSaved && originalFile != file) {
         const Outcome gone = remove(originalFile);
         out.removed << gone.removed;
+        if (!gone.ok)
+            out.warnings << QString("The radio was saved under its new name, but its old file %1 could not be removed (%2): "
+                                    "it is still in the list.").arg(originalFile, gone.message);
     }
     for (const Radio &r : others) {
         if (r.file == file) continue;
-        if (writeEnabled(r.file, false, &err)) { out.written << r.file; out.disabledOthers << r.name(); }
+        QString e2, w2;
+        if (writeEnabled(r.file, false, &e2, &w2)) { out.written << r.file; out.disabledOthers << r.name(); }
+        else out.warnings << QString("%1 could NOT be switched off (%2): two radios are now enabled on the same "
+                                     "interface. Switch one of them off.").arg(r.name(), e2);
     }
     out.ok = true;
     return out;
@@ -482,9 +527,10 @@ Outcome RadioStore::setEnabled(const QString &file, bool on, const Presence &p)
     Radio r;
     if (!find(file, &r)) { out.message = "Radio not found."; return out; }
     if (!r.saved) { out.message = "Open this radio and save it first - a factory model cannot be switched."; return out; }
-    QString err;
+    QString err, warn;
     if (!on) {
-        if (!writeEnabled(file, false, &err)) { out.message = "Could not write the radio file: " + err; return out; }
+        if (!writeEnabled(file, false, &err, &warn)) { out.message = "Could not write the radio file: " + err; return out; }
+        if (!warn.isEmpty()) out.warnings << warn;
         out.written << file; out.ok = true; return out;
     }
     QString why;
@@ -504,10 +550,15 @@ Outcome RadioStore::setEnabled(const QString &file, bool on, const Presence &p)
     }
     QList<Radio> others;
     for (const Radio &u : usersOf(r.data, file, &p)) if (isEnabled(u.data)) others.append(u);
-    if (!writeEnabled(file, true, &err)) { out.message = "Could not write the radio file: " + err; return out; }
+    if (!writeEnabled(file, true, &err, &warn)) { out.message = "Could not write the radio file: " + err; return out; }
+    if (!warn.isEmpty()) out.warnings << warn;
     out.written << file;
-    for (const Radio &u : others)
-        if (writeEnabled(u.file, false, &err)) { out.written << u.file; out.disabledOthers << u.name(); }
+    for (const Radio &u : others) {
+        QString e2, w2;
+        if (writeEnabled(u.file, false, &e2, &w2)) { out.written << u.file; out.disabledOthers << u.name(); }
+        else out.warnings << QString("%1 could NOT be switched off (%2): two radios are now enabled on the same "
+                                     "interface. Switch one of them off.").arg(u.name(), e2);
+    }
     out.ok = true;
     return out;
 }
@@ -544,8 +595,8 @@ QStringList RadioStore::reconcile(const Presence &p, QStringList *written)
         // "unknown" is not "absent".
         if (r.data.contains("bluetooth") && !p.btKnown
             && !str(r.data.value("bluetooth").toObject(), "mac").isEmpty()) continue;
-        QString err;
-        if (writeEnabled(r.file, false, &err)) {
+        QString err, warn;
+        if (writeEnabled(r.file, false, &err, &warn)) {
             off << r.name();
             if (written) *written << r.file;
         }

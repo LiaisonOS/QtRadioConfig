@@ -55,4 +55,6 @@ private:
     QMap<QString, QString> m_btNamesNew;
     bool                m_btEmptyOk = false; // the first query worked and listed nothing: "none paired" is a fact
     bool                m_btAgain = false;  // asked while a query was running: ask once more after
+    QProcess           *m_btWatch = nullptr; // listens to the Bluetooth service: pairings change with no kernel event
+    QTimer             *m_btCoalesce = nullptr;
 };

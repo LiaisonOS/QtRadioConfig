@@ -51,6 +51,18 @@ private:
     QJsonObject collect(QString *err) const;
     void say(const QString &text);
 
+    // Every setting of the form is watched against what it was when the form
+    // opened: a changed one is framed in orange at once, and Save lists every
+    // change (old -> new) and asks before anything is written. Added after a
+    // baud rate changed by the mouse wheel was saved unseen (2026-12-29).
+    struct Tracked { QWidget *w; QString label; QString base; QString baseShown; QGroupBox *section; };
+    void track(QWidget *w, const QString &label, QGroupBox *section = nullptr);
+    static QString valueOf(const QWidget *w);    // what is compared (a list: its stored value, not its wording)
+    static QString shownOf(const QWidget *w);    // what the operator reads
+    void markChanges();
+    QStringList changes() const;             // "Label: old -> new", only what Save would write differently
+    QList<Tracked> m_tracked;
+
     RadioStore  *m_store;
     DeviceProbe *m_probe;
     Radio        m_radio;

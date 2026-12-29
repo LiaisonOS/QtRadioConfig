@@ -25,11 +25,29 @@
 #include <QScrollArea>
 #include <QSpinBox>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 
 // A drop-down that shows ALL its lines when opened - no scrolling for a short list.
+// A drop-down the mouse wheel does NOT change. Turning the wheel to scroll the
+// window while the pointer happened to be over a list changed that list - on
+// the USB device list, that silently picked ANOTHER radio's device (12-29).
+// The wheel is passed on, so it scrolls the window as expected.
+class QuietCombo : public QComboBox {
+public:
+    using QComboBox::QComboBox;
+protected:
+    void wheelEvent(QWheelEvent *e) override { e->ignore(); }
+};
+class QuietSpin : public QSpinBox {
+public:
+    using QSpinBox::QSpinBox;
+protected:
+    void wheelEvent(QWheelEvent *e) override { e->ignore(); }
+};
+
 static QComboBox *fullCombo(int minChars = 18)
 {
-    auto *c = new QComboBox;
+    auto *c = new QuietCombo;
     c->setMaxVisibleItems(40);
     c->setStyleSheet(QStringLiteral("QComboBox { combobox-popup: 0; }"));
     c->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
@@ -60,7 +78,7 @@ static QLabel *hint(const QString &text = QString())
 
 static QSpinBox *percent(int value)
 {
-    auto *s = new QSpinBox;
+    auto *s = new QuietSpin;
     s->setRange(-1, 100);
     s->setSpecialValueText(QStringLiteral("leave as it is"));   // shown at -1
     s->setSuffix(QStringLiteral(" %"));
@@ -215,7 +233,10 @@ RadioEditor::RadioEditor(RadioStore *store, DeviceProbe *probe, const Radio &rad
     m_rigConf = new QLineEdit(rc.value("conf").toString());
     m_rigConf->setPlaceholderText(QStringLiteral("Extra Hamlib settings, e.g. serial_handshake=None (optional)"));
     m_pttOnly = new QCheckBox(QStringLiteral("PTT only (no frequency or mode control)"));
-    m_pttOnly->setChecked(!rc.value("pttOnly").toString().isEmpty() || rc.value("pttOnly").toBool());
+    {   // ticked for true / "true" only: a file that says "false" used to open ticked, and Save then wrote "true"
+        const QJsonValue po = rc.value("pttOnly");
+        m_pttOnly->setChecked(po.isBool() ? po.toBool() : po.toString().trimmed().toLower() == QLatin1String("true"));
+    }
     m_primeRig = new QCheckBox(QStringLiteral("Prime the radio before use"));
     m_primeRig->setChecked(rc.value("primeRig").toBool());
     // ---- the tests: on THIS radio's own device ---------------------------------
@@ -316,7 +337,9 @@ RadioEditor::RadioEditor(RadioStore *store, DeviceProbe *probe, const Radio &rad
                             cell(QStringLiteral("Mic monitor (0 = off)"), m_audMon, 130),
                             cell(QStringLiteral("Automatic gain"), m_audAgc, 150)}));
     audCol->addWidget(hint(QStringLiteral("These are the levels applied to this radio's own sound card each time a mode starts "
-                                          "on it. What you see here is what is set.")));
+                                          "on it. What you see here is what is set. With every level on \"leave as it is\", the "
+                                          "sound card is not touched. With this section unticked, the standard levels are applied "
+                                          "(output 42 %, monitor 52 %, input 31 %, automatic gain off).")));
     audCol->addWidget(m_audOwn);
 
     // ---- notes ----------------------------------------------------------------------
@@ -419,6 +442,113 @@ RadioEditor::RadioEditor(RadioStore *store, DeviceProbe *probe, const Radio &rad
     const QScreen *scr = QGuiApplication::primaryScreen();
     const int maxH = scr ? scr->availableGeometry().height() - 60 : 760;
     resize(900, qMin(820, maxH));
+
+    // From here on, every setting is compared with what it is at this moment.
+    track(m_vendor, QStringLiteral("Brand"));
+    track(m_model, QStringLiteral("Model"));
+    track(m_hf, QStringLiteral("Band HF"));
+    track(m_vhf, QStringLiteral("Band VHF"));
+    track(m_uhf, QStringLiteral("Band UHF"));
+    track(m_enabled, QStringLiteral("Radio enabled"));
+    track(m_usb, QStringLiteral("USB device"));
+    track(m_sound, QStringLiteral("Sound interface"));
+    track(m_kiss, QStringLiteral("Own KISS TNC on USB"));
+    track(m_kissBaud, QStringLiteral("KISS baud rate"));
+    track(m_catBox, QStringLiteral("CAT control (section)"));
+    track(m_rigId, QStringLiteral("Hamlib rig ID"), m_catBox);
+    track(m_baud, QStringLiteral("CAT baud rate"), m_catBox);
+    track(m_ptt, QStringLiteral("PTT"), m_catBox);
+    track(m_rigConf, QStringLiteral("Extra Hamlib settings"), m_catBox);
+    track(m_pttOnly, QStringLiteral("PTT only"), m_catBox);
+    track(m_primeRig, QStringLiteral("Prime the radio before use"), m_catBox);
+    track(m_varaBox, QStringLiteral("VARA FM (section)"));
+    track(m_varaRig, QStringLiteral("VARA FM rig"), m_varaBox);
+    track(m_varaPort, QStringLiteral("VARA FM PTT port"), m_varaBox);
+    track(m_varaVia, QStringLiteral("VARA FM PTT via"), m_varaBox);
+    track(m_varaBaud, QStringLiteral("VARA FM baud rate"), m_varaBox);
+    track(m_varaDtr, QStringLiteral("VARA FM DTR"), m_varaBox);
+    track(m_varaRts, QStringLiteral("VARA FM RTS"), m_varaBox);
+    track(m_btBox, QStringLiteral("Bluetooth TNC (section)"));
+    track(m_btDevice, QStringLiteral("Bluetooth device"), m_btBox);
+    track(m_btName, QStringLiteral("Bluetooth name"), m_btBox);
+    track(m_btChannel, QStringLiteral("Bluetooth channel"), m_btBox);
+    track(m_audioBox, QStringLiteral("Audio levels (section)"));
+    track(m_audOut, QStringLiteral("Output to radio (TX)"), m_audioBox);
+    track(m_audCtl, QStringLiteral("Output control"), m_audioBox);
+    track(m_audIn, QStringLiteral("Input from radio (RX)"), m_audioBox);
+    track(m_audMon, QStringLiteral("Mic monitor"), m_audioBox);
+    track(m_audAgc, QStringLiteral("Automatic gain"), m_audioBox);
+    track(m_notes, QStringLiteral("Radio settings (notes)"));
+    track(m_fieldNotes, QStringLiteral("Field notes"));
+}
+
+// ---------------------------------------------------------------------------
+// what was changed since the form opened
+// ---------------------------------------------------------------------------
+QString RadioEditor::valueOf(const QWidget *w)
+{
+    if (auto *x = qobject_cast<const QLineEdit *>(w))      return x->text().trimmed();
+    if (auto *x = qobject_cast<const QComboBox *>(w)) {
+        // A device list rewords its lines while devices come and go ("IN USE
+        // by ..."): the stored value is compared, never the wording.
+        const QVariant d = x->currentData();
+        return d.isValid() ? d.toString().trimmed() : x->currentText().trimmed();
+    }
+    if (auto *x = qobject_cast<const QSpinBox *>(w))       return x->text().trimmed();
+    if (auto *x = qobject_cast<const QCheckBox *>(w))      return x->isChecked() ? QStringLiteral("on") : QStringLiteral("off");
+    if (auto *x = qobject_cast<const QGroupBox *>(w))      return x->isChecked() ? QStringLiteral("on") : QStringLiteral("off");
+    if (auto *x = qobject_cast<const QPlainTextEdit *>(w)) return x->toPlainText().trimmed();
+    return QString();
+}
+
+QString RadioEditor::shownOf(const QWidget *w)
+{
+    if (auto *x = qobject_cast<const QComboBox *>(w)) return x->currentText().trimmed();
+    return valueOf(w);
+}
+
+void RadioEditor::track(QWidget *w, const QString &label, QGroupBox *section)
+{
+    if (!w) return;
+    m_tracked.append({w, label, valueOf(w), shownOf(w), section});
+    if (auto *x = qobject_cast<QLineEdit *>(w))           connect(x, &QLineEdit::textChanged, this, [this] { markChanges(); });
+    else if (auto *x = qobject_cast<QComboBox *>(w))      connect(x, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this] { markChanges(); });
+    else if (auto *x = qobject_cast<QSpinBox *>(w))       connect(x, QOverload<int>::of(&QSpinBox::valueChanged), this, [this] { markChanges(); });
+    else if (auto *x = qobject_cast<QCheckBox *>(w))      connect(x, &QCheckBox::toggled, this, [this] { markChanges(); });
+    else if (auto *x = qobject_cast<QGroupBox *>(w))      connect(x, &QGroupBox::toggled, this, [this] { markChanges(); });
+    else if (auto *x = qobject_cast<QPlainTextEdit *>(w)) connect(x, &QPlainTextEdit::textChanged, this, [this] { markChanges(); });
+}
+
+void RadioEditor::markChanges()
+{
+    // The orange frame comes from the application's style ([changed="true"]).
+    for (const Tracked &t : m_tracked) {
+        const bool changed = valueOf(t.w) != t.base;
+        if (t.w->property("changed").toBool() == changed) continue;
+        t.w->setProperty("changed", changed);
+        t.w->style()->unpolish(t.w); t.w->style()->polish(t.w);
+        t.w->update();
+    }
+}
+
+QStringList RadioEditor::changes() const
+{
+    auto shown = [](QString v) {
+        v.replace('\n', QStringLiteral(" / "));
+        if (v.isEmpty()) v = QStringLiteral("(empty)");
+        return v.size() > 60 ? v.left(57) + QStringLiteral("...") : v;
+    };
+    QStringList out;
+    for (const Tracked &t : m_tracked) {
+        const QString now = valueOf(t.w);
+        if (now == t.base) continue;
+        // a setting inside a section that is switched off is not written: the
+        // section's own line ("... (section): on -> off") says what happens
+        if (t.section && !t.section->isChecked()) continue;
+        if (qobject_cast<const QPlainTextEdit *>(t.w)) out << t.label + QStringLiteral(": the text was changed");
+        else out << QStringLiteral("%1:  %2  \u2192  %3").arg(t.label, shown(t.baseShown), shown(shownOf(t.w)));
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -752,7 +882,11 @@ QJsonObject RadioEditor::collect(QString *err) const
         v.outControl = m_audCtl->currentData().toString();
         const QJsonObject lv = RadioStore::audioLevels(v);
         if (!lv.isEmpty()) d["audio"] = QJsonObject{{"levels", lv}};
-        else if (RadioStore::audioView(m_radio.data).ownScript.isEmpty()) d.remove("audio");
+        else if (RadioStore::audioView(m_radio.data).ownScript.isEmpty())
+            // Every level on "leave as it is": stored as that choice, so the
+            // sound card is left alone (no block at all meant the STANDARD
+            // levels were applied at the next mode start).
+            d["audio"] = QJsonObject{{"levels", QJsonObject{{"leave", true}}}};
         // (an own script with no level set here stays as it is)
     } else {
         d.remove("audio");
@@ -770,6 +904,44 @@ void RadioEditor::onSave()
     QString err;
     const QJsonObject data = collect(&err);
     if (!err.isEmpty()) { say(err); return; }
+
+    // A mode is running on this radio: its device binding and its "enabled"
+    // are not changed under that mode. Everything else can be saved.
+    if (m_radio.saved && !m_radio.file.endsWith(QLatin1String(".bt.json"))) {
+        const qint64 pid = RigTools::rigDaemonOn(QStringLiteral("/dev/cat-") + QFileInfo(m_radio.file).completeBaseName());
+        const bool deviceChanged = RadioStore::usbKeys(data.value("usb").toObject())
+                                != RadioStore::usbKeys(m_radio.data.value("usb").toObject());
+        const bool switchedOff = RadioStore::isEnabled(m_radio.data) && !RadioStore::isEnabled(data);
+        const bool renamed = data.value("vendor").toString().trimmed() != m_radio.data.value("vendor").toString().trimmed()
+                          || data.value("model").toString().trimmed() != m_radio.data.value("model").toString().trimmed();
+        if (pid && (deviceChanged || switchedOff || renamed)) {
+            say(QStringLiteral("A mode is running on this radio right now (rig daemon, process %1). Its device, its name and "
+                               "its \"enabled\" switch cannot be changed under that mode: stop the mode first. "
+                               "Nothing was changed.").arg(pid));
+            return;
+        }
+    }
+
+    // Nothing is written before the operator has SEEN what this Save changes.
+    if (m_radio.saved) {
+        const QStringList ch = changes();
+        QMessageBox box(this);
+        box.setIcon(ch.isEmpty() ? QMessageBox::Information : QMessageBox::Warning);
+        box.setWindowTitle(windowTitle());
+        if (ch.isEmpty()) {
+            box.setText(QStringLiteral("No setting of %1 was changed.").arg(m_radio.name()));
+            box.setInformativeText(QStringLiteral("Save it as it is? (This binds the radio to its device again.)"));
+        } else {
+            box.setText(QStringLiteral("Save %1 setting(s) changed on %2?").arg(ch.size()).arg(m_radio.name()));
+            box.setInformativeText(ch.join(QStringLiteral("\n")));
+        }
+        QPushButton *yes = box.addButton(QStringLiteral("Save"), QMessageBox::AcceptRole);
+        QPushButton *no = box.addButton(QStringLiteral("Go back"), QMessageBox::RejectRole);
+        box.setDefaultButton(no);
+        box.setEscapeButton(no);
+        box.exec();
+        if (box.clickedButton() != yes) { say(QStringLiteral("Not saved. Nothing was changed.")); return; }
+    }
 
     RadioStore::SaveOptions opt;
     for (;;) {
@@ -793,6 +965,14 @@ void RadioEditor::onRemove()
                     QMessageBox::Yes | QMessageBox::No, this);
     box.setDefaultButton(QMessageBox::No);
     if (box.exec() != QMessageBox::Yes) return;
+    if (!m_radio.file.endsWith(QLatin1String(".bt.json"))) {
+        const qint64 pid = RigTools::rigDaemonOn(QStringLiteral("/dev/cat-") + QFileInfo(m_radio.file).completeBaseName());
+        if (pid) {
+            say(QStringLiteral("A mode is running on this radio right now (rig daemon, process %1). Stop that mode first. "
+                               "Nothing was removed.").arg(pid));
+            return;
+        }
+    }
     const Outcome o = m_store->remove(m_radio.file);
     if (!o.ok) { say(o.message); return; }
     m_result = o; m_removed = true;

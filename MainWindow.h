@@ -36,12 +36,17 @@ private:
     void openEditorFor(const Radio &r, bool highlightDevice);
     void toggleEnabled(const QString &file, bool on);
     void notice(const QString &text, bool problem = true);
+    void clearNotice();                     // hides the notice - unless a standing problem must stay on screen
+    QString standing() const;               // problems that stay until they are gone: damaged files, a failed binding
+    bool modeRunsOn(const QString &file, const QString &what);   // says so and returns true when a mode is using this radio
 
     RadioStore  m_store;
     DeviceProbe m_probe;
     RigBind     m_bind;
 
     QStringList m_order;                    // rows keep their place while devices come and go
+    QStringList m_damaged;                  // the operator's radio files that cannot be read
+    QString     m_bindProblem;              // the last binding failure, until a binding succeeds
     QMap<QString, QList<Radio>> m_catalog;  // brand -> factory models
 
     QFrame       *m_noticeBox;

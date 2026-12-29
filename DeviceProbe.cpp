@@ -145,12 +145,28 @@ DeviceProbe::DeviceProbe(QObject *parent) : QObject(parent)
     m_now.sound = readSoundCards();
     m_now.soundPorts = portsOf(m_now.sound);
     refreshBluetooth();
+
+    // A pairing made or removed in the Bluetooth settings raises no kernel
+    // device event. The Bluetooth service says it on the system bus: listen
+    // there, and read the pairings again a moment after it speaks. If the
+    // listener cannot run, pairings are read as before (device events, and
+    // each time a form opens).
+    m_btCoalesce = new QTimer(this); m_btCoalesce->setSingleShot(true); m_btCoalesce->setInterval(1500);
+    connect(m_btCoalesce, &QTimer::timeout, this, [this] { refreshBluetooth(); });
+    m_btWatch = new QProcess(this);
+    connect(m_btWatch, &QProcess::readyReadStandardOutput, this, [this] {
+        m_btWatch->readAllStandardOutput();                // the content is not needed
+        if (!m_btCoalesce->isActive()) m_btCoalesce->start();   // one reading per burst of news
+    });
+    m_btWatch->setProcessChannelMode(QProcess::SeparateChannels);
+    m_btWatch->start("dbus-monitor", {"--system", "type='signal',sender='org.bluez'"});
 }
 
 DeviceProbe::~DeviceProbe()
 {
     if (m_sock >= 0) ::close(m_sock);
     if (m_bt) { m_bt->disconnect(this); m_bt->kill(); m_bt->waitForFinished(500); }
+    if (m_btWatch) { m_btWatch->disconnect(this); m_btWatch->kill(); m_btWatch->waitForFinished(500); }
 }
 
 void DeviceProbe::onKernelEvent()

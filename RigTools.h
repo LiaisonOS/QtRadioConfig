@@ -13,6 +13,8 @@
 // PTT safety, three layers: it releases by itself after 10 seconds; closing
 // the form releases it; and the test's own rig daemon is tied to this program,
 // so if the program dies the daemon dies with it and the radio un-keys.
+// (A radio keyed by a CAT command does not un-key when its daemon dies: for
+// PTT = RIG a guard process sends the release if this program dies.)
 //
 #include <QObject>
 #include <QProcess>
@@ -68,6 +70,7 @@ private:
     QTimer     *m_jobTimer = nullptr;
 
     QProcess   *m_pttProc = nullptr;
+    QProcess   *m_pttGuardProc = nullptr; // un-keys a CAT-keyed radio if THIS program dies (see pttOn)
     QTcpSocket *m_pttSock = nullptr;
     QTimer     *m_pttGuard = nullptr;     // releases after 10 s
     QTimer     *m_pttRetry = nullptr;     // waits for the test daemon's port to open
