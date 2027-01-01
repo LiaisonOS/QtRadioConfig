@@ -91,6 +91,13 @@ private:
     QLineEdit *m_btName;
     QComboBox *m_btDevice, *m_btChannel;
     QLabel    *m_btNote;
+    // The obvious device is selected for the operator - and only the obvious
+    // one: a radio that has no device yet, and exactly ONE candidate. Two
+    // candidates, or a list the operator has touched: nothing is selected.
+    bool m_autoReady = false;                    // the form is built and watched
+    bool m_usbTouched = false, m_usbAuto = false;
+    bool m_btTouched = false,  m_btAuto = false;
+    bool m_enabledTouched = false, m_enabledAuto = false;   // "Radio enabled" ticked with a device selected here
     // audio levels
     QGroupBox *m_audioBox;
     QSpinBox  *m_audOut, *m_audIn, *m_audMon;

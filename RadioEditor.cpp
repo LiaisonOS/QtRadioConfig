@@ -21,6 +21,7 @@
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QScreen>
 #include <QScrollArea>
 #include <QSpinBox>
@@ -310,6 +311,7 @@ RadioEditor::RadioEditor(RadioStore *store, DeviceProbe *probe, const Radio &rad
     m_btChannel = choice({{"1", "1"}, {"2", "2"}}, bt.value("channel").toVariant().toString());
     m_btNote = hint();
     connect(m_btDevice, QOverload<int>::of(&QComboBox::activated), this, [this](int) {
+        m_btTouched = true; m_btAuto = false;          // the operator chose: nothing is selected for him any more
         const QString mac = m_btDevice->currentData().toString();
         const QString name = m_probe->presence().btNames.value(mac.toLower());
         if (!name.isEmpty() && m_btName->text().trimmed().isEmpty()) m_btName->setText(name);
@@ -434,6 +436,10 @@ RadioEditor::RadioEditor(RadioStore *store, DeviceProbe *probe, const Radio &rad
 
     fillUsb(); fillSound(); fillBluetooth();
     connect(m_usb, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this] { syncInterface(); });
+    connect(m_usb, QOverload<int>::of(&QComboBox::activated), this, [this](int) {
+        m_usbTouched = true; m_usbAuto = false;        // the operator chose: nothing is selected for him any more
+        fillUsb();                                     // (the "selected for you" note goes away)
+    });
     syncInterface();
     if (highlightDevice)
         m_usbNote->setText(QStringLiteral("This radio's USB device was not detected on this computer. "
@@ -480,6 +486,14 @@ RadioEditor::RadioEditor(RadioStore *store, DeviceProbe *probe, const Radio &rad
     track(m_audAgc, QStringLiteral("Automatic gain"), m_audioBox);
     track(m_notes, QStringLiteral("Radio settings (notes)"));
     track(m_fieldNotes, QStringLiteral("Field notes"));
+
+    // The obvious device is selected only now, AFTER every setting was noted:
+    // it is framed like any other change, and Save lists it.
+    // Only for a radio being ADDED: a radio already saved is never given a
+    // device it did not have.
+    m_autoReady = !m_radio.saved && !highlightDevice;
+    connect(m_enabled, &QCheckBox::clicked, this, [this] { m_enabledTouched = true; m_enabledAuto = false; });
+    if (m_autoReady) devicesChanged();
 }
 
 // ---------------------------------------------------------------------------
@@ -565,6 +579,7 @@ void RadioEditor::fillUsb()
     m_usb->clear();
     m_usb->addItem(QStringLiteral("— none —"), QStringLiteral("none"));
     int mine = -1;
+    QList<int> freeLines;                      // the lines that read FREE
     // Which present device is this radio's? The one with the SAME by-id name.
     // (Some radios show two ports under one serial number - FT-710, FT-991A -
     // and only the by-id name tells the CAT port from the other.) The serial
@@ -587,6 +602,7 @@ void RadioEditor::fillUsb()
         else if (users.isEmpty()) lead = QStringLiteral("FREE");
         else                      lead = QStringLiteral("IN USE by ") + users.join(", ");
         m_usb->addItem(lead + QStringLiteral("  —  ") + dev.label(), QStringLiteral("dev:") + dev.byId);
+        if (!own && users.isEmpty()) freeLines << m_usb->count() - 1;
         if (own && mine < 0) mine = m_usb->count() - 1;
     }
     QString note;
@@ -607,6 +623,20 @@ void RadioEditor::fillUsb()
           + QStringLiteral("This list updates by itself when a device is plugged in or unplugged (%1 device(s) seen now).").arg(devs.size());
     int idx = (keep == QLatin1String("?first")) ? qMax(0, mine) : m_usb->findData(keep);
     if (idx < 0) idx = qMax(0, mine);          // the selected device was unplugged
+    // The obvious one: this radio has no device yet, it is a radio that uses a
+    // USB adapter, the operator has not touched the list, and exactly ONE
+    // device is FREE. Two FREE devices: nothing is selected. A selection made
+    // here is taken back if a second FREE device shows up.
+    const bool wantsUsb = !m_radio.data.contains("bluetooth")
+                       && m_radio.data.value("audio_usb").toObject().value("port_path").toString().trimmed().isEmpty();
+    if (m_autoReady && !m_usbTouched && !hasSaved && wantsUsb
+        && (m_usbAuto || m_usb->itemData(idx).toString() == QLatin1String("none"))) {
+        m_usbAuto = freeLines.size() == 1;
+        idx = m_usbAuto ? freeLines.first() : 0;
+        if (m_usbAuto)
+            note = QStringLiteral("Selected for you: it is the only FREE USB device on this computer. "
+                                  "Check it, then Save.  ") + note;
+    }
     m_usb->setCurrentIndex(idx);
     m_usb->blockSignals(false);
     m_usbNote->setText(note);
@@ -657,6 +687,11 @@ void RadioEditor::fillBluetooth()
     m_btDevice->clear();
     m_btDevice->addItem(QStringLiteral("— none —"), QString());
     QStringList macs = p.btNames.keys();
+    // The name this radio's model gives itself over Bluetooth ("TH-D75"),
+    // compared without case, dashes or spaces.
+    auto plain = [](QString s) { s = s.toLower(); s.remove(QRegularExpression(QStringLiteral("[^a-z0-9]"))); return s; };
+    const QString wanted = plain(m_radio.data.value("bluetooth").toObject().value("deviceName").toString());
+    QList<int> sameName;                       // paired, used by no radio, and named like this radio
     for (const QString &mac : macs) {
         // PAIRED is what this list holds. "Connected" is another thing and is
         // only said when a live link is really there.
@@ -667,11 +702,24 @@ void RadioEditor::fillBluetooth()
             users << r.name() + (RadioStore::isEnabled(r.data) ? QString() : QStringLiteral(" (disabled)"));
         const QString lead = users.isEmpty() ? QString() : QStringLiteral("IN USE by ") + users.join(", ") + QStringLiteral("  —  ");
         m_btDevice->addItem(lead + QStringLiteral("%1  (%2)  — paired%3").arg(p.btNames.value(mac), mac.toUpper(), live), mac.toUpper());
+        if (users.isEmpty() && wanted.size() >= 3 && plain(p.btNames.value(mac)).contains(wanted))
+            sameName << m_btDevice->count() - 1;
     }
     if (!savedMac.isEmpty() && !p.btPaired.contains(savedMac.toLower()))
         m_btDevice->addItem(QStringLiteral("[saved] %1 (not paired with this computer)").arg(savedMac.toUpper()), savedMac.toUpper());
     int idx = keep.isEmpty() ? 0 : m_btDevice->findData(keep.toUpper());
-    m_btDevice->setCurrentIndex(qMax(0, idx));
+    idx = qMax(0, idx);
+    // The obvious one: this radio has no Bluetooth device yet, the operator
+    // has not touched the list, and exactly ONE paired device that no radio
+    // uses carries this model's name. Two of them: nothing is selected.
+    bool selectedForYou = false;
+    if (m_autoReady && !m_btTouched && savedMac.isEmpty() && m_btBox->isChecked()
+        && (m_btAuto || idx == 0)) {
+        m_btAuto = sameName.size() == 1;
+        idx = m_btAuto ? sameName.first() : 0;
+        selectedForYou = m_btAuto;
+    }
+    m_btDevice->setCurrentIndex(idx);
     m_btDevice->blockSignals(false);
 
     QString note;
@@ -682,6 +730,9 @@ void RadioEditor::fillBluetooth()
     else
         note = QStringLiteral("The list shows the devices PAIRED with this computer. Paired does not mean connected: "
                               "the link is made when a mode starts on this radio.");
+    if (selectedForYou)
+        note = QStringLiteral("Selected for you: it is the only paired device named like this radio that no radio uses. "
+                              "Check it, then Save.  ") + note;
     m_btNote->setText(note);
 }
 
@@ -696,7 +747,20 @@ void RadioEditor::syncInterface()
         : QStringLiteral("Not used: this radio has a USB adapter, and its sound card is the one that sits with that adapter."));
 }
 
-void RadioEditor::devicesChanged() { fillUsb(); fillSound(); fillBluetooth(); syncInterface(); }
+void RadioEditor::devicesChanged()
+{
+    fillUsb(); fillSound(); fillBluetooth(); syncInterface();
+    // A device selected for the operator comes with "Radio enabled" ticked, so
+    // that Save is all that is left to do. If that selection is taken back,
+    // so is the tick - unless the operator set the box himself.
+    const bool selected = m_usbAuto || m_btAuto;
+    if (selected && !m_enabledTouched && !m_enabled->isChecked()) { m_enabledAuto = true; m_enabled->setChecked(true); }
+    else if (!selected && m_enabledAuto) { m_enabledAuto = false; m_enabled->setChecked(false); }
+    // (the lists are refilled without signals: a device selected for the
+    // operator must still get its frame)
+    if (m_autoReady && (m_usbAuto || m_btAuto || m_usb->property("changed").toBool()
+                        || m_btDevice->property("changed").toBool())) markChanges();
+}
 
 // ---------------------------------------------------------------------------
 // the tests
